@@ -30,6 +30,11 @@ final class MPVPlayer {
     @ObservationIgnored private var pending: Channel?
     @ObservationIgnored private var retryCount = 0
     @ObservationIgnored private var retryWork: DispatchWorkItem?
+    // Channels where hardware decoding produced no picture; they use software
+    // decoding for the rest of the session, so reconnects skip the stall.
+    @ObservationIgnored private var softwareOnly: Set<String> = []
+    @ObservationIgnored private var stallWork: DispatchWorkItem?
+    private static let stallTimeout: Double = 8
     @ObservationIgnored private var playingSince: Date?
     private static let retryDelays: [Double] = [0.2, 0.5, 1, 2, 3, 5, 8, 10]
     @ObservationIgnored lazy var videoView: MPVVideoView = MPVVideoView(player: self)
@@ -40,6 +45,8 @@ final class MPVPlayer {
         let options: [(String, String)] = [
             ("vo", "libmpv"),
             ("hwdec", "auto-safe"),
+            // Interlaced broadcasts (1080i, 576i) would show combing; this only kicks in for interlaced frames.
+            ("deinterlace", "auto"),
             ("idle", "yes"),
             ("terminal", "no"),
             ("input-default-bindings", "no"),
@@ -101,6 +108,11 @@ final class MPVPlayer {
         duration = 0
         seekable = false
         partiallySeekable = false
+        videoWidth = 0
+        videoHeight = 0
+        videoCodec = ""
+        stallWork?.cancel()
+        command(["set", "hwdec", softwareOnly.contains(channel.url) ? "no" : "auto-safe"])
         command(["set", "user-agent", channel.userAgent ?? Self.defaultUserAgent])
         command(["set", "referrer", channel.referrer ?? ""])
         command(["loadfile", channel.url, "replace"])
@@ -111,6 +123,7 @@ final class MPVPlayer {
 
     func stop() {
         cancelRetry()
+        stallWork?.cancel()
         command(["stop"])
         nowPlaying = nil
     }
@@ -164,6 +177,23 @@ final class MPVPlayer {
         }
         retryWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// If a stream has a video track but no frame was decoded shortly after loading,
+    /// hardware decoding is likely stuck (VideoToolbox rejects some interlaced H.264,
+    /// for example). Reload with software decoding and remember that for the channel.
+    private func armStallWatchdog() {
+        stallWork?.cancel()
+        guard let channel = nowPlaying, !softwareOnly.contains(channel.url) else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.nowPlaying?.url == channel.url, self.errorMessage == nil else { return }
+            guard !self.videoCodec.isEmpty, self.videoWidth == 0 else { return }
+            debugLog("no video after \(Self.stallTimeout)s, switching \(channel.name) to software decoding")
+            self.softwareOnly.insert(channel.url)
+            self.load(channel)
+        }
+        stallWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.stallTimeout, execute: work)
     }
 
     func renderContextReady() {
@@ -233,6 +263,7 @@ final class MPVPlayer {
                     self.errorMessage = nil
                     self.isReconnecting = false
                     self.playingSince = Date()
+                    self.armStallWatchdog()
                 }
             case MPV_EVENT_SHUTDOWN:
                 return
@@ -254,6 +285,9 @@ final class MPVPlayer {
         }
         guard let data = p.data else {
             if name == "duration" { DispatchQueue.main.async { self.duration = 0 } }
+            if name == "dwidth" || name == "dheight" {
+                DispatchQueue.main.async { if name == "dwidth" { self.videoWidth = 0 } else { self.videoHeight = 0 } }
+            }
             if name == "video-codec" || name == "hwdec-current" {
                 DispatchQueue.main.async {
                     if name == "video-codec" { self.videoCodec = "" } else { self.hwdec = "" }
