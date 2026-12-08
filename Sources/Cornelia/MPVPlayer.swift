@@ -1,5 +1,6 @@
 import AppKit
 import CMpv
+import IOKit.pwr_mgt
 import Observation
 
 @Observable
@@ -7,7 +8,7 @@ final class MPVPlayer {
     static let defaultUserAgent = "VLC/3.0.21 LibVLC/3.0.21"
 
     // State mirrored from mpv
-    var isPaused = false
+    var isPaused = false { didSet { updateSleepBlock() } }
     var isBuffering = false
     var isIdle = true
     var volume: Double = UserDefaults.standard.object(forKey: "volume") as? Double ?? 100
@@ -17,8 +18,8 @@ final class MPVPlayer {
     var videoCodec = ""
     var hwdec = ""
     var fps: Double = 0
-    var errorMessage: String?
-    var nowPlaying: Channel?
+    var errorMessage: String? { didSet { updateSleepBlock() } }
+    var nowPlaying: Channel? { didSet { updateSleepBlock() } }
     var isReconnecting = false
     var duration: Double = 0
     @ObservationIgnored private var seekable = false
@@ -36,6 +37,9 @@ final class MPVPlayer {
     @ObservationIgnored private var stallWork: DispatchWorkItem?
     private static let stallTimeout: Double = 8
     @ObservationIgnored private var playingSince: Date?
+    // Keeps the display awake while video plays. libmpv's own stop-screensaver
+    // only works with mpv's built-in window, not the render API used here.
+    @ObservationIgnored private var sleepAssertion: IOPMAssertionID = 0
     private static let retryDelays: [Double] = [0.2, 0.5, 1, 2, 3, 5, 8, 10]
     @ObservationIgnored lazy var videoView: MPVVideoView = MPVVideoView(player: self)
 
@@ -120,6 +124,23 @@ final class MPVPlayer {
     }
 
     func retry() { if let c = nowPlaying { play(c) } }
+
+    private func updateSleepBlock() {
+        let want = nowPlaying != nil && !isPaused && errorMessage == nil
+        if want, sleepAssertion == 0 {
+            var id: IOPMAssertionID = 0
+            if IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
+                                           IOPMAssertionLevel(kIOPMAssertionLevelOn),
+                                           "Cornelia is playing video" as CFString, &id) == kIOReturnSuccess {
+                sleepAssertion = id
+                debugLog("display sleep blocked")
+            }
+        } else if !want, sleepAssertion != 0 {
+            IOPMAssertionRelease(sleepAssertion)
+            sleepAssertion = 0
+            debugLog("display sleep allowed")
+        }
+    }
 
     func stop() {
         cancelRetry()
